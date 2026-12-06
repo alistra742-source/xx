@@ -19,6 +19,7 @@ import {
   OWNER_ROLE_ID,
   buildPanelPayload,
   buildTicketWelcomeRow,
+  canCloseTicket,
   commandData,
   commandNames,
   findOpenTicket,
@@ -35,7 +36,8 @@ const {
 } = process.env;
 
 const DEFAULT_CATEGORY = 'Support';
-const MERGE_SETTLE_MS = 10 * 60 * 1000;
+/** Remember recent ticket creations so a double click reuses the same channel. */
+const CREATE_TTL_MS = 2 * 60 * 1000;
 
 if (!BOT_TOKEN) {
   console.error('[fatal] BOT_TOKEN is not set. Add it to the environment (Railway -> Variables).');
@@ -53,8 +55,8 @@ const state = {
     supportCategoryId = value;
   },
   client: null,
-  /** userId -> promise of an in-progress ticket creation (prevents double clicks). */
-  creating: new Map(),
+  /** `${guildId}:${userId}` -> { channelId, at } of the last created ticket. */
+  recent: new Map(),
 };
 
 const client = new Client({
@@ -286,6 +288,20 @@ async function resolveCategory(guild) {
   return ensureSupportCategory(guild);
 }
 
+/** Turns Discord's channel-create failure into a message that says what to fix. */
+function explainChannelCreateError(error) {
+  switch (error?.code) {
+    case 50013:
+      return 'I am missing permissions to create the ticket channel. I need **Manage Channels** (and **View Channel** on the support category).';
+    case 50035:
+      return 'Discord rejected the ticket settings. Please try again in a moment.';
+    case 30013:
+      return 'This server has reached the maximum number of channels.';
+    default:
+      return 'I could not create the ticket channel. Check my **Manage Channels** permission on the support category.';
+  }
+}
+
 function ticketOverwrites(guild, member) {
   const me = guild.members.me;
   const overwrites = [
@@ -317,18 +333,29 @@ function ticketOverwrites(guild, member) {
   return overwrites;
 }
 
+/**
+ * Creates (or finds) the member's ticket channel.
+ * Never deletes an existing ticket: that is only done by the Close button.
+ */
 async function createTicket(guild, member) {
-  const existing = state.creating.get(member.id);
-  if (existing) return existing;
+  const key = `${guild.id}:${member.id}`;
 
-  const promise = (async () => {
-    const category = await resolveCategory(guild);
-    if (!category) throw new Error('No support category is available and it could not be created.');
+  const recent = state.recent.get(key);
+  if (recent && Date.now() - recent.at < CREATE_TTL_MS) {
+    const cached = guild.channels.cache.get(recent.channelId);
+    if (cached) return cached;
+    state.recent.delete(key);
+  }
 
-    const alreadyOpen = findOpenTicket(guild, category.id, member.id);
-    if (alreadyOpen) return alreadyOpen;
+  const category = await resolveCategory(guild);
+  if (!category) throw new Error('No support category is available and it could not be created.');
 
-    const channel = await guild.channels.create({
+  const alreadyOpen = findOpenTicket(guild, category.id, member.id);
+  if (alreadyOpen) return alreadyOpen;
+
+  let channel;
+  try {
+    channel = await guild.channels.create({
       name: ticketChannelName(member.user),
       type: ChannelType.GuildText,
       parent: category.id,
@@ -336,30 +363,27 @@ async function createTicket(guild, member) {
       permissionOverwrites: ticketOverwrites(guild, member),
       reason: `Support ticket opened by ${member.user.tag} (${member.id})`,
     });
-
-    // Move the ticket to the top of the category.
-    try {
-      await channel.setPosition(0);
-    } catch {
-      // Non-fatal: position is cosmetic.
-    }
-
-    try {
-      await channel.send({ content: ticketWelcomeContent(member.user), components: [buildTicketWelcomeRow()] });
-    } catch (error) {
-      logError('ticket:welcome', error);
-    }
-
-    return channel;
-  })();
-
-  state.creating.set(member.id, promise);
-  try {
-    return await promise;
-  } finally {
-    // Keep the entry briefly so a second click during creation gets the same channel.
-    setTimeout(() => state.creating.delete(member.id), MERGE_SETTLE_MS).unref();
+  } catch (error) {
+    logError('ticket:create', error);
+    throw new Error(explainChannelCreateError(error));
   }
+
+  state.recent.set(key, { channelId: channel.id, at: Date.now() });
+
+  // Move the ticket to the top of the category.
+  try {
+    await channel.setPosition(0);
+  } catch {
+    // Non-fatal: position is cosmetic.
+  }
+
+  try {
+    await channel.send({ content: ticketWelcomeContent(member.user), components: [buildTicketWelcomeRow()] });
+  } catch (error) {
+    logError('ticket:welcome', error);
+  }
+
+  return channel;
 }
 
 async function handleButton(interaction) {
@@ -370,17 +394,26 @@ async function handleButton(interaction) {
     }
 
     await interaction.deferReply({ flags: EPHEMERAL });
-    const channel = await createTicket(interaction.guild, interaction.member);
-    await interaction.editReply({ content: `Your ticket is ready: <#${channel.id}>` });
+    try {
+      const channel = await createTicket(interaction.guild, interaction.member);
+      await interaction.editReply({ content: `Your ticket is ready: <#${channel.id}>` });
+    } catch (error) {
+      logError('ticket:create', error);
+      await interaction.editReply({ content: error.message });
+    }
     return;
   }
 
   if (interaction.customId === CLOSE_TICKET_BUTTON) {
     const channel = interaction.channel;
+    if (!channel) return;
+
     const perms = interaction.memberPermissions ?? new PermissionsBitField();
-    const canClose = perms.has(PermissionFlagsBits.ManageChannels);
-    if (!canClose) {
-      await interaction.reply({ content: 'Only staff can close this ticket.', flags: EPHEMERAL });
+    if (!canCloseTicket(perms, channel.topic, interaction.user.id)) {
+      await interaction.reply({
+        content: 'Only the person who opened this ticket or staff can close it.',
+        flags: EPHEMERAL,
+      });
       return;
     }
     await interaction.reply({ content: 'Closing this ticket…', flags: EPHEMERAL });

@@ -129,14 +129,19 @@ export function isPanelKind(kind) {
   return Object.hasOwn(PANEL_DEFAULTS, kind);
 }
 
-/** Ergonomic ticket channel name for a member, e.g. `ticket-john-doe`. */
+/**
+ * Ergonomic ticket channel name for a member, e.g. `ticket-john-doe-1234`.
+ * Discord rejects channel names that are just a number, so a fallback name
+ * always keeps some letters in it.
+ */
 export function ticketChannelName(user) {
-  const base = (user?.globalName || user?.username || 'user')
+  const slug = (user?.globalName || user?.username || 'user')
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 80);
+  const base = /[a-z]/.test(slug) ? slug : 'user';
   const suffix = user?.id ? user.id.slice(-4) : '';
   const raw = suffix ? `ticket-${base || 'user'}-${suffix}` : `ticket-${base || 'user'}`;
   return raw.slice(0, 100);
@@ -149,12 +154,12 @@ export function ticketTopic(userId) {
 
 /** Returns the member's open ticket channel in the guild, if there is one. */
 export function findOpenTicket(guild, categoryId, userId) {
-  return guild.channels.cache.find(
-    (channel) =>
-      channel.type === ChannelType.GuildText &&
-      channel.parentId === categoryId &&
-      channel.topic === ticketTopic(userId),
-  );
+  const isTicket = (channel) =>
+    channel.type === ChannelType.GuildText &&
+    (categoryId ? channel.parentId === categoryId : true) &&
+    channel.topic === ticketTopic(userId);
+
+  return guild.channels.cache.find(isTicket) ?? null;
 }
 
 /** Welcome message for a freshly created ticket channel. */
@@ -171,6 +176,15 @@ export function buildTicketWelcomeRow() {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(CLOSE_TICKET_BUTTON).setLabel('Close ticket').setStyle(ButtonStyle.Danger),
   );
+}
+
+/**
+ * Whether a member may delete a ticket channel. The ticket owner may always
+ * close their own ticket; staff need Manage Channels.
+ */
+export function canCloseTicket(memberPermissions, channelTopic, userId) {
+  if (channelTopic && channelTopic === ticketTopic(userId)) return true;
+  return Boolean(memberPermissions?.has?.(PermissionFlagsBits.ManageChannels));
 }
 
 export const EPHEMERAL = MessageFlags.Ephemeral;
